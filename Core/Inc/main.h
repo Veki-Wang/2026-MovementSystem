@@ -59,10 +59,10 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define MOTOR_DIR_Pin GPIO_PIN_0
-#define MOTOR_DIR_GPIO_Port GPIOB
-#define MOTOR_ENA_Pin GPIO_PIN_1
-#define MOTOR_ENA_GPIO_Port GPIOB
+#define MOTOR1_DIR_Pin GPIO_PIN_0
+#define MOTOR1_DIR_GPIO_Port GPIOB
+#define MOTOR2_DIR_Pin GPIO_PIN_2
+#define MOTOR2_DIR_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

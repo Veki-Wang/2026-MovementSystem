@@ -1,142 +1,78 @@
 #include "Motor.h"
 
-/* ============================================================
- * 初始化 — MX_TIM2_Init() 之后调用
- * ============================================================ */
-void Stepper_Init(StepperMotor *motor, TIM_HandleTypeDef *htim, uint32_t channel)
+/* ---------- 硬件参数：改主频 / 细分 时只改这两处 ---------- */
+#define MOTOR_TIM_TICK_HZ    1000000U   /* 定时器计数频率 = 170MHz/(169+1) = 1MHz */
+#define MOTOR_PULSES_PER_REV 1600U      /* DM542 拨码细分 = 1600 脉冲/圈 */
+
+void StepperMotor_Init(StepperMotor *motor, TIM_HandleTypeDef *htim, uint32_t tim_channel, GPIO_TypeDef *dir_port, uint16_t dir_pin)
 {
-    motor->htim        = htim;
-    motor->tim_channel = channel;
-    motor->position    = 0;
-    motor->target      = 0;
+    motor->htim = htim;
+    motor->tim_channel = tim_channel;
+    motor->dir_port = dir_port;
+    motor->dir_pin = dir_pin;
+
+    motor->position = 0;
+    motor->target = 0;
     motor->steps_to_go = 0;
-    motor->ccr_step    = 0;
-    motor->running     = 0;
-    motor->dir         = 1;
+
     motor->edge_toggle = 0;
-
-    TIM_OC_InitTypeDef sConfigOC = {0};
-
-    htim->Instance->CR1 = 0;
-    htim->Init.Prescaler         = MOTOR_TIM_PSC;
-    htim->Init.CounterMode       = TIM_COUNTERMODE_UP;
-    htim->Init.Period            = MOTOR_TIM_ARR;
-    htim->Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    htim->Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-    HAL_TIM_OC_Init(htim);
-
-    sConfigOC.OCMode     = TIM_OCMODE_TOGGLE;
-    sConfigOC.Pulse      = 0;
-    sConfigOC.OCPolarity = TIM_OCPOLARITY_LOW;
-    sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-    HAL_TIM_OC_ConfigChannel(htim, &sConfigOC, channel);
+    motor->running = 0;
+    motor->dir = 1; // 默认方向为正向
 }
 
-/* ============================================================
- * 设置速度 — 连续恒速
- * ============================================================ */
-void Stepper_SetSpeed(StepperMotor *motor, float rpm)
+void StepperMotor_SetSpeed(StepperMotor *motor, float rpm)
 {
     if (rpm == 0.0f) {
-        Stepper_Stop(motor);
+        StepperMotor_Stop(motor);
         return;
     }
 
-    if (rpm > 0.0f) {
-        MOTOR_DIR_CW();
-        motor->dir = 1;
+    if (rpm < 0.0f) {
+        HAL_GPIO_WritePin(motor->dir_port, motor->dir_pin, GPIO_PIN_RESET);
+        motor->dir = 0; // 设置为反向
+        rpm = -rpm;     // 转为正数计算
     } else {
-        MOTOR_DIR_CCW();
-        motor->dir = 0;
-        rpm = -rpm;
+        HAL_GPIO_WritePin(motor->dir_port, motor->dir_pin, GPIO_PIN_SET);
+        motor->dir = 1; // 设置为正向
     }
 
-    motor->ccr_step = Stepper_RPM_to_CCR(rpm);
+    /* toggle 模式：每 (ARR+1) 个计数翻转一次 -> 方波周期 = 2*(ARR+1) 个计数
+       要 f_out = rpm*PPR/60  ->  ARR+1 = TICK*60/(2*PPR*rpm)
+       这里的 30.0f 就是 60/2（已经把 toggle 的 2 倍算进去了） */
+    uint32_t period = (uint32_t)((float)MOTOR_TIM_TICK_HZ * 30.0f / (rpm * (float)MOTOR_PULSES_PER_REV));
+    if (period < 2U) period = 2U; // 至少 2 个计数，防止 ARR/CCR 变成 0
 
-    motor->htim->Instance->CNT = 0;
-    __HAL_TIM_SET_COMPARE(motor->htim, motor->tim_channel, motor->ccr_step);
+    motor->htim->Instance->CNT = 0;                                    // 计数归零，新频率立即生效
+    __HAL_TIM_SET_AUTORELOAD(motor->htim, period - 1U);                // ARR = 周期-1
+    __HAL_TIM_SET_COMPARE(motor->htim, motor->tim_channel, period / 2U); // 50% 占空比
 
-    if (!motor->running) {
+    if (!motor->running)
+    {
         motor->running = 1;
         motor->steps_to_go = 0;
-        MOTOR_ENA_ON();
-        HAL_TIM_OC_Start_IT(motor->htim, motor->tim_channel);
+        HAL_TIM_OC_Start(motor->htim, motor->tim_channel); // 纯硬件出波，不开中断
     }
 }
 
-/* ============================================================
- * 相对移动 — 走 pulses 个脉冲后自动停
- * ============================================================ */
-void Stepper_MoveRel(StepperMotor *motor, int32_t pulses, float rpm)
+void StepperMotor_Stop(StepperMotor *motor)
 {
-    if (pulses == 0 || rpm <= 0.0f) return;
-
-    if (pulses > 0) {
-        MOTOR_DIR_CW();
-        motor->dir = 1;
-        motor->steps_to_go = pulses;
-    } else {
-        MOTOR_DIR_CCW();
-        motor->dir = 0;
-        motor->steps_to_go = -pulses;
-    }
-
-    motor->target = motor->position + pulses;
-    motor->ccr_step = Stepper_RPM_to_CCR(rpm);
-
-    motor->htim->Instance->CNT = 0;
-    __HAL_TIM_SET_COMPARE(motor->htim, motor->tim_channel, motor->ccr_step);
-
-    if (!motor->running) {
-        motor->running = 1;
-        MOTOR_ENA_ON();
-        HAL_TIM_OC_Start_IT(motor->htim, motor->tim_channel);
-    }
-}
-
-/* ============================================================
- * 绝对移动
- * ============================================================ */
-void Stepper_MoveAbs(StepperMotor *motor, int32_t target_pos, float rpm)
-{
-    int32_t delta = target_pos - motor->position;
-    Stepper_MoveRel(motor, delta, rpm);
-}
-
-/* ============================================================
- * 急停
- * ============================================================ */
-void Stepper_Stop(StepperMotor *motor)
-{
-    HAL_TIM_OC_Stop_IT(motor->htim, motor->tim_channel);
+    HAL_TIM_OC_Stop_IT(motor->htim, motor->tim_channel); // 关通道+计数器+CC中断，清掉 MoveRel 遗留的中断使能
     motor->running     = 0;
     motor->steps_to_go = 0;
-    motor->ccr_step    = 0;
-    MOTOR_ENA_OFF();
 }
 
-/* ============================================================
- * 查询是否到位
- * ============================================================ */
-uint8_t Stepper_IsDone(StepperMotor *motor)
+/* 本轮「固定调速」不用中断，下面这段是为第 3 步（定长定位）预留的骨架：
+   到那一步只要用 HAL_TIM_OC_Start_IT 打开中断，这里就会每半个方波进一次，
+   数够 steps_to_go 自动停。注意：不再推进 CCR（硬件方波自己会走）。 */
+void StepperMotor_IRQHandler(StepperMotor *motor)
 {
-    return (motor->steps_to_go == 0) ? 1 : 0;
-}
-
-/* ============================================================
- * 定时器中断回调 — HAL_TIM_OC_DelayElapsedCallback() 中调用
- * ============================================================ */
-void Stepper_IRQHandler(StepperMotor *motor)
-{
-    if (motor->htim->Channel != HAL_TIM_ACTIVE_CHANNEL_1) {
-        return;
-    }
+    if (motor->htim->Channel != HAL_TIM_ACTIVE_CHANNEL_1) return; // 确保是正确的通道中断
 
     motor->edge_toggle ^= 1;
     motor->edge_toggle &= 1;
 
     if (motor->edge_toggle == 1) {
-        /* 上升沿: 一个脉冲完成 */
+        /* 一个完整脉冲结束：记一步 */
         if (motor->dir == 1) {
             motor->position++;
         } else {
@@ -146,20 +82,57 @@ void Stepper_IRQHandler(StepperMotor *motor)
         if (motor->steps_to_go > 0) {
             motor->steps_to_go--;
             if (motor->steps_to_go == 0) {
-                Stepper_Stop(motor);
-                return;
+                StepperMotor_Stop(motor);
             }
         }
     }
+}
 
-    /* 设置下一个比较值 */
-    uint32_t current_ccr = motor->htim->Instance->CCR1;
-    uint32_t next_ccr    = current_ccr + motor->ccr_step;
+void StepperMotor_MoveRel(StepperMotor *motor, int32_t pulses, float rpm)
+{
+    StepperMotor_Stop(motor); // 停止当前运动，清除 steps_to_go
+    if (pulses == 0 || rpm == 0.0f) return;
 
-    uint32_t cnt_now = motor->htim->Instance->CNT;
-    if (next_ccr <= cnt_now + 2) {
-        next_ccr = cnt_now + MOTOR_MIN_CCR;
+    
+    if (pulses > 0) {
+        HAL_GPIO_WritePin(motor->dir_port, motor->dir_pin, GPIO_PIN_SET);
+        motor->dir = 1; // 设置为正向
+        motor->steps_to_go = pulses;
+    } else {
+        HAL_GPIO_WritePin(motor->dir_port, motor->dir_pin, GPIO_PIN_RESET);
+        motor->dir = 0; // 设置为反向
+        motor->steps_to_go = -pulses;
     }
 
-    motor->htim->Instance->CCR1 = (uint16_t)next_ccr;
+    motor->target = motor->position + pulses;
+    motor->edge_toggle = 0;
+
+    if (rpm < 0.0f) rpm = -rpm;     // 转为正数计算
+
+    /* toggle 模式：每 (ARR+1) 个计数翻转一次 -> 方波周期 = 2*(ARR+1) 个计数
+       要 f_out = rpm*PPR/60  ->  ARR+1 = TICK*60/(2*PPR*rpm)
+       这里的 30.0f 就是 60/2（已经把 toggle 的 2 倍算进去了） */
+    uint32_t period = (uint32_t)((float)MOTOR_TIM_TICK_HZ * 30.0f / (rpm * (float)MOTOR_PULSES_PER_REV));
+    if (period < 2U) period = 2U; // 至少 2 个计数，防止 ARR/CCR 变成 0
+
+    motor->htim->Instance->CNT = 0;                                    // 计数归零，新频率立即生效
+    __HAL_TIM_SET_AUTORELOAD(motor->htim, period - 1U);                // ARR = 周期-1
+    __HAL_TIM_SET_COMPARE(motor->htim, motor->tim_channel, period / 2U); // 50% 占空比
+
+    motor->running = 1;
+    HAL_TIM_OC_Start_IT(motor->htim, motor->tim_channel); // 打开比较中断来数步
 }
+
+void StepperMotor_MoveAbs(StepperMotor *motor, int32_t target_position, float rpm)
+{
+    int32_t delta = target_position - motor->position;
+    if (delta == 0) return; // 已经在目标位置，无需移动
+    StepperMotor_MoveRel(motor, delta, rpm);
+}
+
+uint8_t StepperMotor_IsDone(StepperMotor *motor)
+{
+    return (motor->running == 0);
+}
+
+
